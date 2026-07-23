@@ -1,6 +1,7 @@
 import os
 import re
 import sqlite3
+import time
 import uuid
 from datetime import timedelta
 from pathlib import Path
@@ -44,6 +45,7 @@ csrf = CSRFProtect(app)
 
 USERNAME_PATTERN = re.compile(r'^[A-Za-z0-9_]{3,20}$')
 ALLOWED_IMAGE_FORMATS = {'JPEG': '.jpg', 'PNG': '.png', 'WEBP': '.webp'}
+CHAT_RATE_LIMIT = {}
 
 
 def validate_registration(username, password):
@@ -157,7 +159,7 @@ def get_db():
 
 @app.teardown_appcontext
 def close_connection(exception):
-    db = getattr(g, '_database', None)
+    db = g.pop('_database', None)
     if db is not None:
         db.close()
 
@@ -199,6 +201,15 @@ def init_db():
                 reason TEXT NOT NULL,
                 target_type TEXT,
                 status TEXT NOT NULL DEFAULT 'pending',
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS message (
+                id TEXT PRIMARY KEY,
+                sender_id TEXT NOT NULL,
+                recipient_id TEXT,
+                content TEXT NOT NULL,
                 created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
             )
         """)
@@ -306,11 +317,22 @@ def dashboard():
     cursor.execute("SELECT * FROM user WHERE id = ?", (session['user_id'],))
     current_user = cursor.fetchone()
     search_query = request.args.get('q', '').strip()[:80]
+    recent_messages = cursor.execute(
+        """
+        SELECT message.content, message.created_at, user.username
+        FROM message
+        JOIN user ON user.id = message.sender_id
+        WHERE message.recipient_id IS NULL
+        ORDER BY message.rowid DESC
+        LIMIT 50
+        """
+    ).fetchall()
     return render_template(
         'dashboard.html',
         products=find_active_products(search_query),
         user=current_user,
         search_query=search_query,
+        recent_messages=reversed(recent_messages),
     )
 
 # 프로필 페이지: bio 업데이트 가능
@@ -415,6 +437,65 @@ def view_user(user_id):
     if user is None:
         abort(404)
     return render_template('view_user.html', user=user)
+
+
+@app.route('/messages/<other_user_id>', methods=['GET', 'POST'])
+def direct_messages(other_user_id):
+    if 'user_id' not in session:
+        return redirect(url_for('login'))
+    if other_user_id == session['user_id']:
+        abort(400)
+
+    db = get_db()
+    other_user = db.execute(
+        """
+        SELECT id, username FROM user
+        WHERE id = ? AND status = 'active'
+        """,
+        (other_user_id,),
+    ).fetchone()
+    if other_user is None:
+        abort(404)
+
+    if request.method == 'POST':
+        content = request.form.get('content', '').strip()
+        if not 1 <= len(content) <= 500:
+            flash('메시지는 1~500자여야 합니다.')
+            return redirect(url_for('direct_messages', other_user_id=other_user_id))
+
+        db.execute(
+            """
+            INSERT INTO message
+                (id, sender_id, recipient_id, content, created_at)
+            VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
+            """,
+            (str(uuid.uuid4()), session['user_id'], other_user_id, content),
+        )
+        db.commit()
+        return redirect(url_for('direct_messages', other_user_id=other_user_id))
+
+    messages = db.execute(
+        """
+        SELECT message.*, user.username AS sender_username
+        FROM message
+        JOIN user ON user.id = message.sender_id
+        WHERE (sender_id = ? AND recipient_id = ?)
+           OR (sender_id = ? AND recipient_id = ?)
+        ORDER BY message.rowid ASC
+        LIMIT 100
+        """,
+        (
+            session['user_id'],
+            other_user_id,
+            other_user_id,
+            session['user_id'],
+        ),
+    ).fetchall()
+    return render_template(
+        'direct_messages.html',
+        other_user=other_user,
+        messages=messages,
+    )
 
 # 상품 등록
 @app.route('/product/new', methods=['GET', 'POST'])
@@ -622,11 +703,67 @@ def report():
         selected_id=request.args.get('target_id', '')[:36],
     )
 
-# 실시간 채팅: 클라이언트가 메시지를 보내면 전체 브로드캐스트
+@socketio.on('connect')
+def handle_socket_connect(auth=None):
+    user_id = session.get('user_id')
+    if user_id is None:
+        return False
+    user = get_db().execute(
+        'SELECT status FROM user WHERE id = ?',
+        (user_id,),
+    ).fetchone()
+    if user is None or user['status'] != 'active':
+        return False
+
+
 @socketio.on('send_message')
 def handle_send_message_event(data):
-    data['message_id'] = str(uuid.uuid4())
-    send(data, broadcast=True)
+    user_id = session.get('user_id')
+    user = get_db().execute(
+        'SELECT username, status FROM user WHERE id = ?',
+        (user_id,),
+    ).fetchone() if user_id else None
+    if user is None or user['status'] != 'active':
+        send({'error': '로그인이 필요합니다.'})
+        return
+
+    message = data.get('message', '').strip() if isinstance(data, dict) else ''
+    if not 1 <= len(message) <= 500:
+        send({'error': '메시지는 1~500자여야 합니다.'})
+        return
+
+    now = time.monotonic()
+    recent_events = [
+        timestamp
+        for timestamp in CHAT_RATE_LIMIT.get(user_id, [])
+        if now - timestamp < 10
+    ]
+    if len(recent_events) >= 5:
+        CHAT_RATE_LIMIT[user_id] = recent_events
+        send({'error': '메시지를 너무 빠르게 보내고 있습니다.'})
+        return
+    recent_events.append(now)
+    CHAT_RATE_LIMIT[user_id] = recent_events
+
+    message_id = str(uuid.uuid4())
+    db = get_db()
+    db.execute(
+        """
+        INSERT INTO message
+            (id, sender_id, recipient_id, content, created_at)
+        VALUES (?, ?, NULL, ?, CURRENT_TIMESTAMP)
+        """,
+        (message_id, user_id, message),
+    )
+    db.commit()
+    send(
+        {
+            'message_id': message_id,
+            'username': user['username'],
+            'message': message,
+        },
+        broadcast=True,
+    )
 
 if __name__ == '__main__':
     init_db()  # 앱 컨텍스트 내에서 테이블 생성

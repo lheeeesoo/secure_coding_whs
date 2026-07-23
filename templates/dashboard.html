@@ -24,7 +24,11 @@
 
 <h3>실시간 채팅</h3>
 <div id="chat">
-  <ul id="messages"></ul>
+  <ul id="messages">
+    {% for chat_message in recent_messages %}
+      <li>{{ chat_message.username }}: {{ chat_message.content }}</li>
+    {% endfor %}
+  </ul>
   <input id="chat_input" type="text" placeholder="메시지를 입력하세요">
   <button onclick="sendMessage()">전송</button>
 </div>
@@ -37,7 +41,11 @@
   socket.on('message', function(data) {
     var messages = document.getElementById('messages');
     var item = document.createElement('li');
-    item.textContent = data.username + ": " + data.message;
+    if (data.error) {
+      item.textContent = "알림: " + data.error;
+    } else {
+      item.textContent = data.username + ": " + data.message;
+    }
     messages.appendChild(item);
     window.scrollTo(0, document.body.scrollHeight);
   });
@@ -45,7 +53,7 @@
     var input = document.getElementById('chat_input');
     var message = input.value;
     if (message) {
-      socket.emit('send_message', { 'username': "{{ user.username }}", 'message': message });
+      socket.emit('send_message', { 'message': message });
       input.value = "";
     }
   }

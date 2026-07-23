@@ -1,0 +1,18 @@
+{% extends "base.html" %}
+{% block title %}1:1 메시지{% endblock %}
+{% block content %}
+<h2>{{ other_user.username }}님과의 메시지</h2>
+<ul>
+  {% for message in messages %}
+    <li><strong>{{ message.sender_username }}</strong>: {{ message.content }}</li>
+  {% else %}
+    <li>아직 메시지가 없습니다.</li>
+  {% endfor %}
+</ul>
+<form method="post">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+  <textarea name="content" rows="3" maxlength="500"
+            placeholder="메시지를 입력하세요" required></textarea>
+  <button type="submit">보내기</button>
+</form>
+{% endblock %}

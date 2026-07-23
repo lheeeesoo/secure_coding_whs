@@ -18,6 +18,7 @@ import app as market_app
 def client(tmp_path):
     market_app.DATABASE = str(tmp_path / 'test-market.db')
     market_app.UPLOAD_FOLDER = tmp_path / 'uploads'
+    market_app.CHAT_RATE_LIMIT.clear()
     market_app.app.config.update(
         TESTING=True,
         WTF_CSRF_ENABLED=False,
