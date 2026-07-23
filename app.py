@@ -5,7 +5,7 @@ import uuid
 from datetime import timedelta
 
 from dotenv import load_dotenv
-from flask import Flask, render_template, request, redirect, url_for, session, flash, g
+from flask import Flask, abort, render_template, request, redirect, url_for, session, flash, g
 from flask_socketio import SocketIO, send
 from flask_wtf.csrf import CSRFProtect
 from werkzeug.security import check_password_hash, generate_password_hash
@@ -38,6 +38,34 @@ def validate_registration(username, password):
     if not re.search(r'[A-Za-z]', password) or not re.search(r'\d', password):
         return '비밀번호에는 영문과 숫자가 각각 하나 이상 포함되어야 합니다.'
     return None
+
+
+def validate_product(title, description, price_text):
+    if not 2 <= len(title) <= 80:
+        return None, '상품명은 2~80자여야 합니다.'
+    if not 1 <= len(description) <= 1000:
+        return None, '상품 설명은 1~1000자여야 합니다.'
+    if not price_text.isdigit():
+        return None, '가격은 1 이상의 정수로 입력해야 합니다.'
+
+    price = int(price_text)
+    if not 1 <= price <= 100_000_000:
+        return None, '가격은 1원 이상 1억 원 이하여야 합니다.'
+    return price, None
+
+
+def get_product_or_404(product_id):
+    cursor = get_db().cursor()
+    cursor.execute('SELECT * FROM product WHERE id = ?', (product_id,))
+    product = cursor.fetchone()
+    if product is None:
+        abort(404)
+    return product
+
+
+def require_product_owner(product):
+    if session.get('user_id') != product['seller_id']:
+        abort(403)
 
 # 데이터베이스 연결 관리: 요청마다 연결 생성 후 사용, 종료 시 close
 def get_db():
@@ -187,9 +215,17 @@ def new_product():
     if 'user_id' not in session:
         return redirect(url_for('login'))
     if request.method == 'POST':
-        title = request.form['title']
-        description = request.form['description']
-        price = request.form['price']
+        title = request.form.get('title', '').strip()
+        description = request.form.get('description', '').strip()
+        price, validation_error = validate_product(
+            title,
+            description,
+            request.form.get('price', '').strip(),
+        )
+        if validation_error:
+            flash(validation_error)
+            return redirect(url_for('new_product'))
+
         db = get_db()
         cursor = db.cursor()
         product_id = str(uuid.uuid4())
@@ -202,16 +238,58 @@ def new_product():
         return redirect(url_for('dashboard'))
     return render_template('new_product.html')
 
+
+@app.route('/product/<product_id>/edit', methods=['GET', 'POST'])
+def edit_product(product_id):
+    if 'user_id' not in session:
+        return redirect(url_for('login'))
+
+    product = get_product_or_404(product_id)
+    require_product_owner(product)
+
+    if request.method == 'POST':
+        title = request.form.get('title', '').strip()
+        description = request.form.get('description', '').strip()
+        price, validation_error = validate_product(
+            title,
+            description,
+            request.form.get('price', '').strip(),
+        )
+        if validation_error:
+            flash(validation_error)
+            return redirect(url_for('edit_product', product_id=product_id))
+
+        db = get_db()
+        db.execute(
+            'UPDATE product SET title = ?, description = ?, price = ? WHERE id = ?',
+            (title, description, price, product_id),
+        )
+        db.commit()
+        flash('상품을 수정했습니다.')
+        return redirect(url_for('view_product', product_id=product_id))
+
+    return render_template('edit_product.html', product=product)
+
+
+@app.route('/product/<product_id>/delete', methods=['POST'])
+def delete_product(product_id):
+    if 'user_id' not in session:
+        return redirect(url_for('login'))
+
+    product = get_product_or_404(product_id)
+    require_product_owner(product)
+
+    db = get_db()
+    db.execute('DELETE FROM product WHERE id = ?', (product_id,))
+    db.commit()
+    flash('상품을 삭제했습니다.')
+    return redirect(url_for('dashboard'))
+
 # 상품 상세보기
 @app.route('/product/<product_id>')
 def view_product(product_id):
-    db = get_db()
-    cursor = db.cursor()
-    cursor.execute("SELECT * FROM product WHERE id = ?", (product_id,))
-    product = cursor.fetchone()
-    if not product:
-        flash('상품을 찾을 수 없습니다.')
-        return redirect(url_for('dashboard'))
+    product = get_product_or_404(product_id)
+    cursor = get_db().cursor()
     # 판매자 정보 조회
     cursor.execute("SELECT * FROM user WHERE id = ?", (product['seller_id'],))
     seller = cursor.fetchone()

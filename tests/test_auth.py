@@ -1,25 +1,9 @@
-import os
 import sqlite3
 
 import pytest
 from werkzeug.security import check_password_hash
 
-os.environ.setdefault('SECRET_KEY', 'test-only-secret-key')
-
 import app as market_app
-
-
-@pytest.fixture()
-def client(tmp_path):
-    market_app.DATABASE = str(tmp_path / 'test-market.db')
-    market_app.app.config.update(
-        TESTING=True,
-        WTF_CSRF_ENABLED=False,
-    )
-    market_app.init_db()
-
-    with market_app.app.test_client() as test_client:
-        yield test_client
 
 
 def test_registration_stores_password_hash(client):
