@@ -1,6 +1,8 @@
 import sqlite3
+from io import BytesIO
 
 import app as market_app
+from PIL import Image
 
 
 def register_and_login(client, username):
@@ -119,6 +121,76 @@ def test_invalid_price_is_rejected(client):
             'description': '가격 검증 테스트',
             'price': '-1000',
         },
+    )
+
+    assert response.status_code == 302
+    with sqlite3.connect(market_app.DATABASE) as db:
+        product_count = db.execute('SELECT COUNT(*) FROM product').fetchone()[0]
+    assert product_count == 0
+
+
+def test_public_user_can_search_products(client):
+    register_and_login(client, 'owner_user')
+    create_product(client, title='보안 키보드')
+    client.post('/logout')
+
+    response = client.get('/?q=키보드')
+
+    assert response.status_code == 200
+    assert '보안 키보드'.encode() in response.data
+
+
+def test_search_treats_wildcard_as_literal(client):
+    register_and_login(client, 'owner_user')
+    create_product(client, title='100% 충전기')
+    create_product(client, title='일반 충전기')
+    client.post('/logout')
+
+    response = client.get('/?q=%')
+
+    assert '100% 충전기'.encode() in response.data
+    assert '일반 충전기'.encode() not in response.data
+
+
+def test_valid_product_image_is_saved_with_random_name(client):
+    register_and_login(client, 'owner_user')
+    image_bytes = BytesIO()
+    Image.new('RGB', (10, 10), color='blue').save(image_bytes, format='PNG')
+    image_bytes.seek(0)
+
+    response = client.post(
+        '/product/new',
+        data={
+            'title': '사진 상품',
+            'description': '안전한 이미지 업로드 테스트',
+            'price': '30000',
+            'image': (image_bytes, 'original-name.png'),
+        },
+        content_type='multipart/form-data',
+    )
+
+    assert response.status_code == 302
+    with sqlite3.connect(market_app.DATABASE) as db:
+        image_filename = db.execute(
+            'SELECT image_filename FROM product WHERE title = ?',
+            ('사진 상품',),
+        ).fetchone()[0]
+    assert image_filename != 'original-name.png'
+    assert (market_app.UPLOAD_FOLDER / image_filename).is_file()
+
+
+def test_fake_image_is_rejected(client):
+    register_and_login(client, 'owner_user')
+
+    response = client.post(
+        '/product/new',
+        data={
+            'title': '가짜 사진 상품',
+            'description': '확장자만 이미지인 파일',
+            'price': '30000',
+            'image': (BytesIO(b'not a real image'), 'malware.png'),
+        },
+        content_type='multipart/form-data',
     )
 
     assert response.status_code == 302

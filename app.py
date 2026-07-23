@@ -3,11 +3,24 @@ import re
 import sqlite3
 import uuid
 from datetime import timedelta
+from pathlib import Path
 
 from dotenv import load_dotenv
-from flask import Flask, abort, render_template, request, redirect, url_for, session, flash, g
+from flask import (
+    Flask,
+    abort,
+    flash,
+    g,
+    redirect,
+    render_template,
+    request,
+    send_from_directory,
+    session,
+    url_for,
+)
 from flask_socketio import SocketIO, send
 from flask_wtf.csrf import CSRFProtect
+from PIL import Image, UnidentifiedImageError
 from werkzeug.security import check_password_hash, generate_password_hash
 
 load_dotenv()
@@ -22,12 +35,15 @@ app.config.update(
     SESSION_COOKIE_SAMESITE='Lax',
     SESSION_COOKIE_SECURE=os.environ.get('SESSION_COOKIE_SECURE', 'false').lower() == 'true',
     PERMANENT_SESSION_LIFETIME=timedelta(minutes=30),
+    MAX_CONTENT_LENGTH=5 * 1024 * 1024,
 )
 DATABASE = 'market.db'
+UPLOAD_FOLDER = Path(app.root_path) / 'uploads'
 socketio = SocketIO(app)
 csrf = CSRFProtect(app)
 
 USERNAME_PATTERN = re.compile(r'^[A-Za-z0-9_]{3,20}$')
+ALLOWED_IMAGE_FORMATS = {'JPEG': '.jpg', 'PNG': '.png', 'WEBP': '.webp'}
 
 
 def validate_registration(username, password):
@@ -67,6 +83,66 @@ def require_product_owner(product):
     if session.get('user_id') != product['seller_id']:
         abort(403)
 
+
+def escape_like(value):
+    return value.replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_')
+
+
+def find_active_products(search_query=''):
+    cursor = get_db().cursor()
+    if search_query:
+        pattern = f'%{escape_like(search_query)}%'
+        cursor.execute(
+            """
+            SELECT * FROM product
+            WHERE status = 'active'
+              AND (title LIKE ? ESCAPE '\\' OR description LIKE ? ESCAPE '\\')
+            ORDER BY rowid DESC
+            """,
+            (pattern, pattern),
+        )
+    else:
+        cursor.execute(
+            "SELECT * FROM product WHERE status = 'active' ORDER BY rowid DESC"
+        )
+    return cursor.fetchall()
+
+
+def save_product_image(uploaded_file):
+    if uploaded_file is None or not uploaded_file.filename:
+        return None
+
+    try:
+        image = Image.open(uploaded_file.stream)
+        image.verify()
+        uploaded_file.stream.seek(0)
+        image = Image.open(uploaded_file.stream)
+        image_format = image.format
+        if image_format not in ALLOWED_IMAGE_FORMATS:
+            raise ValueError
+
+        image.thumbnail((1600, 1600))
+        if image_format == 'JPEG':
+            image = image.convert('RGB')
+
+        UPLOAD_FOLDER.mkdir(parents=True, exist_ok=True)
+        filename = f'{uuid.uuid4().hex}{ALLOWED_IMAGE_FORMATS[image_format]}'
+        image.save(UPLOAD_FOLDER / filename, format=image_format)
+        return filename
+    except (UnidentifiedImageError, OSError, ValueError):
+        return None
+
+
+def ensure_column(db, table_name, column_name, column_definition):
+    columns = {
+        row['name']
+        for row in db.execute(f'PRAGMA table_info({table_name})').fetchall()
+    }
+    if column_name not in columns:
+        db.execute(
+            f'ALTER TABLE {table_name} ADD COLUMN {column_name} {column_definition}'
+        )
+
 # 데이터베이스 연결 관리: 요청마다 연결 생성 후 사용, 종료 시 close
 def get_db():
     db = getattr(g, '_database', None)
@@ -102,7 +178,9 @@ def init_db():
                 title TEXT NOT NULL,
                 description TEXT NOT NULL,
                 price TEXT NOT NULL,
-                seller_id TEXT NOT NULL
+                seller_id TEXT NOT NULL,
+                image_filename TEXT,
+                status TEXT NOT NULL DEFAULT 'active'
             )
         """)
         # 신고 테이블 생성
@@ -114,14 +192,19 @@ def init_db():
                 reason TEXT NOT NULL
             )
         """)
+        ensure_column(db, 'product', 'image_filename', 'TEXT')
+        ensure_column(db, 'product', 'status', "TEXT NOT NULL DEFAULT 'active'")
         db.commit()
 
 # 기본 라우트
 @app.route('/')
 def index():
-    if 'user_id' in session:
-        return redirect(url_for('dashboard'))
-    return render_template('index.html')
+    search_query = request.args.get('q', '').strip()[:80]
+    return render_template(
+        'index.html',
+        products=find_active_products(search_query),
+        search_query=search_query,
+    )
 
 # 회원가입
 @app.route('/register', methods=['GET', 'POST'])
@@ -187,10 +270,13 @@ def dashboard():
     # 현재 사용자 조회
     cursor.execute("SELECT * FROM user WHERE id = ?", (session['user_id'],))
     current_user = cursor.fetchone()
-    # 모든 상품 조회
-    cursor.execute("SELECT * FROM product")
-    all_products = cursor.fetchall()
-    return render_template('dashboard.html', products=all_products, user=current_user)
+    search_query = request.args.get('q', '').strip()[:80]
+    return render_template(
+        'dashboard.html',
+        products=find_active_products(search_query),
+        user=current_user,
+        search_query=search_query,
+    )
 
 # 프로필 페이지: bio 업데이트 가능
 @app.route('/profile', methods=['GET', 'POST'])
@@ -226,12 +312,21 @@ def new_product():
             flash(validation_error)
             return redirect(url_for('new_product'))
 
+        image_filename = save_product_image(request.files.get('image'))
+        if request.files.get('image') and request.files['image'].filename and not image_filename:
+            flash('이미지는 JPG, PNG 또는 WEBP 형식이어야 합니다.')
+            return redirect(url_for('new_product'))
+
         db = get_db()
         cursor = db.cursor()
         product_id = str(uuid.uuid4())
         cursor.execute(
-            "INSERT INTO product (id, title, description, price, seller_id) VALUES (?, ?, ?, ?, ?)",
-            (product_id, title, description, price, session['user_id'])
+            """
+            INSERT INTO product
+                (id, title, description, price, seller_id, image_filename)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (product_id, title, description, price, session['user_id'], image_filename)
         )
         db.commit()
         flash('상품이 등록되었습니다.')
@@ -259,10 +354,22 @@ def edit_product(product_id):
             flash(validation_error)
             return redirect(url_for('edit_product', product_id=product_id))
 
+        image_filename = product['image_filename']
+        uploaded_image = request.files.get('image')
+        if uploaded_image and uploaded_image.filename:
+            image_filename = save_product_image(uploaded_image)
+            if not image_filename:
+                flash('이미지는 JPG, PNG 또는 WEBP 형식이어야 합니다.')
+                return redirect(url_for('edit_product', product_id=product_id))
+
         db = get_db()
         db.execute(
-            'UPDATE product SET title = ?, description = ?, price = ? WHERE id = ?',
-            (title, description, price, product_id),
+            """
+            UPDATE product
+            SET title = ?, description = ?, price = ?, image_filename = ?
+            WHERE id = ?
+            """,
+            (title, description, price, image_filename, product_id),
         )
         db.commit()
         flash('상품을 수정했습니다.')
@@ -294,6 +401,13 @@ def view_product(product_id):
     cursor.execute("SELECT * FROM user WHERE id = ?", (product['seller_id'],))
     seller = cursor.fetchone()
     return render_template('view_product.html', product=product, seller=seller)
+
+
+@app.route('/uploads/<path:filename>')
+def uploaded_file(filename):
+    if not re.fullmatch(r'[0-9a-f]{32}\.(?:jpg|png|webp)', filename):
+        abort(404)
+    return send_from_directory(UPLOAD_FOLDER, filename)
 
 # 신고하기
 @app.route('/report', methods=['GET', 'POST'])

@@ -2,3 +2,5 @@
 *.pptx
 __pycache__
 .env
+/uploads/*
+!/uploads/.gitkeep

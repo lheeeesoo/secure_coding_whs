@@ -11,3 +11,4 @@ dependencies:
     - flask-wtf
     - python-dotenv
     - pytest
+    - pillow
