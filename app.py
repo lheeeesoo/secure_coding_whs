@@ -49,6 +49,10 @@ ALLOWED_IMAGE_FORMATS = {'JPEG': '.jpg', 'PNG': '.png', 'WEBP': '.webp'}
 def validate_registration(username, password):
     if not USERNAME_PATTERN.fullmatch(username):
         return '사용자명은 3~20자의 영문, 숫자, 밑줄만 사용할 수 있습니다.'
+    return validate_password(password)
+
+
+def validate_password(password):
     if not 8 <= len(password) <= 72:
         return '비밀번호는 8~72자여야 합니다.'
     if not re.search(r'[A-Za-z]', password) or not re.search(r'\d', password):
@@ -168,7 +172,10 @@ def init_db():
                 id TEXT PRIMARY KEY,
                 username TEXT UNIQUE NOT NULL,
                 password TEXT NOT NULL,
-                bio TEXT
+                bio TEXT,
+                role TEXT NOT NULL DEFAULT 'user',
+                status TEXT NOT NULL DEFAULT 'active',
+                balance INTEGER NOT NULL DEFAULT 100000
             )
         """)
         # 상품 테이블 생성
@@ -194,7 +201,26 @@ def init_db():
         """)
         ensure_column(db, 'product', 'image_filename', 'TEXT')
         ensure_column(db, 'product', 'status', "TEXT NOT NULL DEFAULT 'active'")
+        ensure_column(db, 'user', 'role', "TEXT NOT NULL DEFAULT 'user'")
+        ensure_column(db, 'user', 'status', "TEXT NOT NULL DEFAULT 'active'")
+        ensure_column(db, 'user', 'balance', 'INTEGER NOT NULL DEFAULT 100000')
         db.commit()
+
+
+@app.before_request
+def load_logged_in_user():
+    user_id = session.get('user_id')
+    if user_id is None:
+        g.current_user = None
+        return
+
+    g.current_user = get_db().execute(
+        'SELECT * FROM user WHERE id = ?',
+        (user_id,),
+    ).fetchone()
+    if g.current_user is None or g.current_user['status'] != 'active':
+        session.clear()
+        g.current_user = None
 
 # 기본 라우트
 @app.route('/')
@@ -243,6 +269,9 @@ def login():
         cursor.execute("SELECT * FROM user WHERE username = ?", (username,))
         user = cursor.fetchone()
         if user and check_password_hash(user['password'], password):
+            if user['status'] != 'active':
+                flash('현재 이용할 수 없는 계정입니다.')
+                return redirect(url_for('login'))
             session.clear()
             session.permanent = True
             session['user_id'] = user['id']
@@ -286,7 +315,10 @@ def profile():
     db = get_db()
     cursor = db.cursor()
     if request.method == 'POST':
-        bio = request.form.get('bio', '')
+        bio = request.form.get('bio', '').strip()
+        if len(bio) > 500:
+            flash('소개글은 500자 이하여야 합니다.')
+            return redirect(url_for('profile'))
         cursor.execute("UPDATE user SET bio = ? WHERE id = ?", (bio, session['user_id']))
         db.commit()
         flash('프로필이 업데이트되었습니다.')
@@ -294,6 +326,89 @@ def profile():
     cursor.execute("SELECT * FROM user WHERE id = ?", (session['user_id'],))
     current_user = cursor.fetchone()
     return render_template('profile.html', user=current_user)
+
+
+@app.route('/profile/password', methods=['POST'])
+def change_password():
+    if 'user_id' not in session:
+        return redirect(url_for('login'))
+
+    current_password = request.form.get('current_password', '')
+    new_password = request.form.get('new_password', '')
+    validation_error = validate_password(new_password)
+    if validation_error:
+        flash(validation_error)
+        return redirect(url_for('profile'))
+
+    user = get_db().execute(
+        'SELECT * FROM user WHERE id = ?',
+        (session['user_id'],),
+    ).fetchone()
+    if user is None or not check_password_hash(user['password'], current_password):
+        flash('현재 비밀번호가 올바르지 않습니다.')
+        return redirect(url_for('profile'))
+
+    if check_password_hash(user['password'], new_password):
+        flash('새 비밀번호는 현재 비밀번호와 달라야 합니다.')
+        return redirect(url_for('profile'))
+
+    db = get_db()
+    db.execute(
+        'UPDATE user SET password = ? WHERE id = ?',
+        (generate_password_hash(new_password, method='scrypt'), user['id']),
+    )
+    db.commit()
+    session.clear()
+    flash('비밀번호를 변경했습니다. 새 비밀번호로 다시 로그인하세요.')
+    return redirect(url_for('login'))
+
+
+@app.route('/users')
+def users():
+    if 'user_id' not in session:
+        return redirect(url_for('login'))
+
+    search_query = request.args.get('q', '').strip()[:20]
+    if search_query:
+        pattern = f'%{escape_like(search_query)}%'
+        all_users = get_db().execute(
+            """
+            SELECT id, username, bio FROM user
+            WHERE status = 'active' AND username LIKE ? ESCAPE '\\'
+            ORDER BY username LIMIT 50
+            """,
+            (pattern,),
+        ).fetchall()
+    else:
+        all_users = get_db().execute(
+            """
+            SELECT id, username, bio FROM user
+            WHERE status = 'active'
+            ORDER BY username LIMIT 50
+            """
+        ).fetchall()
+    return render_template(
+        'users.html',
+        users=all_users,
+        search_query=search_query,
+    )
+
+
+@app.route('/user/<user_id>')
+def view_user(user_id):
+    if 'user_id' not in session:
+        return redirect(url_for('login'))
+
+    user = get_db().execute(
+        """
+        SELECT id, username, bio FROM user
+        WHERE id = ? AND status = 'active'
+        """,
+        (user_id,),
+    ).fetchone()
+    if user is None:
+        abort(404)
+    return render_template('view_user.html', user=user)
 
 # 상품 등록
 @app.route('/product/new', methods=['GET', 'POST'])

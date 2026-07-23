@@ -1,0 +1,21 @@
+{% extends "base.html" %}
+{% block title %}사용자 찾기{% endblock %}
+{% block content %}
+<h2>사용자 찾기</h2>
+<form method="get">
+  <input type="search" name="q" maxlength="20" value="{{ search_query }}"
+         placeholder="사용자명 검색">
+  <button type="submit">검색</button>
+</form>
+<ul>
+  {% for listed_user in users %}
+    <li>
+      <a href="{{ url_for('view_user', user_id=listed_user.id) }}">
+        {{ listed_user.username }}
+      </a>
+    </li>
+  {% else %}
+    <li>검색 결과가 없습니다.</li>
+  {% endfor %}
+</ul>
+{% endblock %}
