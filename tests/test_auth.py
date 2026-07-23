@@ -190,3 +190,76 @@ def test_user_search_and_profile_view(client):
 
     assert 'profile_target'.encode() in search_response.data
     assert 'profile_target'.encode() in profile_response.data
+
+
+def test_repeated_login_failures_are_rate_limited(client):
+    client.post(
+        '/register',
+        data={'username': 'limited_user', 'password': 'Password123'},
+    )
+
+    for _ in range(5):
+        client.post(
+            '/login',
+            data={'username': 'limited_user', 'password': 'WrongPassword123'},
+        )
+    response = client.post(
+        '/login',
+        data={'username': 'limited_user', 'password': 'Password123'},
+        follow_redirects=True,
+    )
+
+    assert '로그인 시도가 너무 많습니다.'.encode() in response.data
+    with client.session_transaction() as user_session:
+        assert 'user_id' not in user_session
+
+
+def test_security_headers_are_set(client):
+    response = client.get('/')
+
+    assert response.headers['X-Content-Type-Options'] == 'nosniff'
+    assert response.headers['X-Frame-Options'] == 'DENY'
+    assert 'default-src' in response.headers['Content-Security-Policy']
+
+
+def test_post_without_csrf_token_is_rejected_when_enabled(client):
+    market_app.app.config['WTF_CSRF_ENABLED'] = True
+    try:
+        response = client.post(
+            '/register',
+            data={'username': 'csrf_user', 'password': 'Password123'},
+        )
+    finally:
+        market_app.app.config['WTF_CSRF_ENABLED'] = False
+
+    assert response.status_code == 400
+
+
+def test_session_cookie_has_security_attributes(client):
+    client.post(
+        '/register',
+        data={'username': 'cookie_user', 'password': 'Password123'},
+    )
+
+    response = client.post(
+        '/login',
+        data={'username': 'cookie_user', 'password': 'Password123'},
+    )
+    cookie_header = response.headers.get('Set-Cookie', '')
+
+    assert 'HttpOnly' in cookie_header
+    assert 'SameSite=Lax' in cookie_header
+
+
+def test_logout_rejects_get_request(client):
+    response = client.get('/logout')
+
+    assert response.status_code == 405
+
+
+def test_not_found_page_does_not_expose_internal_details(client):
+    response = client.get('/path-that-does-not-exist')
+
+    assert response.status_code == 404
+    assert '페이지를 찾을 수 없음'.encode() in response.data
+    assert b'Traceback' not in response.data

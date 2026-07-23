@@ -49,6 +49,7 @@ csrf = CSRFProtect(app)
 USERNAME_PATTERN = re.compile(r'^[A-Za-z0-9_]{3,20}$')
 ALLOWED_IMAGE_FORMATS = {'JPEG': '.jpg', 'PNG': '.png', 'WEBP': '.webp'}
 CHAT_RATE_LIMIT = {}
+LOGIN_ATTEMPTS = {}
 
 
 def validate_registration(username, password):
@@ -372,6 +373,18 @@ def login():
     if request.method == 'POST':
         username = request.form.get('username', '').strip()
         password = request.form.get('password', '')
+        attempt_key = (request.remote_addr or 'unknown', username.lower())
+        now = time.monotonic()
+        recent_attempts = [
+            timestamp
+            for timestamp in LOGIN_ATTEMPTS.get(attempt_key, [])
+            if now - timestamp < 300
+        ]
+        if len(recent_attempts) >= 5:
+            LOGIN_ATTEMPTS[attempt_key] = recent_attempts
+            flash('로그인 시도가 너무 많습니다. 잠시 후 다시 시도하세요.')
+            return redirect(url_for('login'))
+
         db = get_db()
         cursor = db.cursor()
         cursor.execute("SELECT * FROM user WHERE username = ?", (username,))
@@ -380,12 +393,15 @@ def login():
             if user['status'] != 'active':
                 flash('현재 이용할 수 없는 계정입니다.')
                 return redirect(url_for('login'))
+            LOGIN_ATTEMPTS.pop(attempt_key, None)
             session.clear()
             session.permanent = True
             session['user_id'] = user['id']
             flash('로그인 성공!')
             return redirect(url_for('dashboard'))
         else:
+            recent_attempts.append(now)
+            LOGIN_ATTEMPTS[attempt_key] = recent_attempts
             flash('아이디 또는 비밀번호가 올바르지 않습니다.')
             return redirect(url_for('login'))
     return render_template('login.html')
@@ -832,6 +848,57 @@ def admin_report_status(report_id):
     flash('신고 처리 상태를 변경했습니다.')
     return redirect(url_for('admin_dashboard'))
 
+
+@app.after_request
+def add_security_headers(response):
+    response.headers['X-Content-Type-Options'] = 'nosniff'
+    response.headers['X-Frame-Options'] = 'DENY'
+    response.headers['Referrer-Policy'] = 'strict-origin-when-cross-origin'
+    response.headers['Content-Security-Policy'] = (
+        "default-src 'self'; "
+        "script-src 'self' 'unsafe-inline' https://cdnjs.cloudflare.com; "
+        "style-src 'self' 'unsafe-inline'; "
+        "img-src 'self' data:; "
+        "connect-src 'self' ws: wss:;"
+    )
+    return response
+
+
+@app.errorhandler(403)
+def forbidden(error):
+    return render_template(
+        'error.html',
+        title='접근 권한 없음',
+        message='이 작업을 수행할 권한이 없습니다.',
+    ), 403
+
+
+@app.errorhandler(404)
+def not_found(error):
+    return render_template(
+        'error.html',
+        title='페이지를 찾을 수 없음',
+        message='요청한 페이지나 데이터를 찾을 수 없습니다.',
+    ), 404
+
+
+@app.errorhandler(413)
+def request_too_large(error):
+    return render_template(
+        'error.html',
+        title='요청 용량 초과',
+        message='업로드 파일은 5MB 이하여야 합니다.',
+    ), 413
+
+
+@app.errorhandler(500)
+def internal_error(error):
+    return render_template(
+        'error.html',
+        title='서버 오류',
+        message='요청을 처리하지 못했습니다.',
+    ), 500
+
 # 상품 등록
 @app.route('/product/new', methods=['GET', 'POST'])
 def new_product():
@@ -971,7 +1038,7 @@ def report():
         cursor = db.cursor()
         if target_type == 'user':
             target = cursor.execute(
-                'SELECT id FROM user WHERE id = ? AND status = ?',
+                'SELECT id, role FROM user WHERE id = ? AND status = ?',
                 (target_id, 'active'),
             ).fetchone()
             if target_id == session['user_id']:
@@ -1024,7 +1091,7 @@ def report():
                     "UPDATE product SET status = 'blocked' WHERE id = ?",
                     (target_id,),
                 )
-            else:
+            elif target['role'] != 'admin':
                 cursor.execute(
                     "UPDATE user SET status = 'suspended' WHERE id = ?",
                     (target_id,),

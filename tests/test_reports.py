@@ -147,3 +147,33 @@ def test_user_cannot_report_self(client):
     with sqlite3.connect(market_app.DATABASE) as db:
         report_count = db.execute('SELECT COUNT(*) FROM report').fetchone()[0]
     assert report_count == 0
+
+
+def test_reports_do_not_automatically_suspend_admin(client):
+    admin_id = register(client, 'reported_admin')
+    with sqlite3.connect(market_app.DATABASE) as db:
+        db.execute(
+            "UPDATE user SET role = 'admin' WHERE id = ?",
+            (admin_id,),
+        )
+        db.commit()
+
+    for index in range(3):
+        submit_report(
+            client,
+            f'admin_reporter_{index}',
+            'user',
+            admin_id,
+        )
+
+    with sqlite3.connect(market_app.DATABASE) as db:
+        status = db.execute(
+            'SELECT status FROM user WHERE id = ?',
+            (admin_id,),
+        ).fetchone()[0]
+        report_count = db.execute(
+            'SELECT COUNT(*) FROM report WHERE target_id = ?',
+            (admin_id,),
+        ).fetchone()[0]
+    assert status == 'active'
+    assert report_count == 3
