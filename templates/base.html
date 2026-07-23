@@ -106,6 +106,9 @@
       <a href="{{ url_for('wallet') }}">포인트</a>
       <a href="{{ url_for('profile') }}">프로필</a>
       <a href="{{ url_for('report') }}">신고하기</a>
+      {% if g.current_user and g.current_user.role == 'admin' %}
+        <a href="{{ url_for('admin_dashboard') }}">관리자</a>
+      {% endif %}
       <form class="nav-form" method="post" action="{{ url_for('logout') }}">
         <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
         <button type="submit">로그아웃</button>

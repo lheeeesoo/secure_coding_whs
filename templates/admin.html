@@ -1,0 +1,89 @@
+{% extends "base.html" %}
+{% block title %}관리자{% endblock %}
+{% block content %}
+<h2>관리자 페이지</h2>
+
+<h3>사용자 관리</h3>
+<ul>
+  {% for listed_user in users %}
+    <li>
+      {{ listed_user.username }} / {{ listed_user.role }} /
+      {{ listed_user.status }} / {{ listed_user.balance }} 포인트
+      <form class="nav-form" method="post"
+            action="{{ url_for('admin_user_status', user_id=listed_user.id) }}">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <select name="status">
+          <option value="active">활성</option>
+          <option value="suspended">휴면</option>
+        </select>
+        <button type="submit">변경</button>
+      </form>
+    </li>
+  {% endfor %}
+</ul>
+
+<h3>상품 관리</h3>
+<ul>
+  {% for product in products %}
+    <li>
+      {{ product.title }} / 판매자 {{ product.seller_name }} / {{ product.status }}
+      <form class="nav-form" method="post"
+            action="{{ url_for('admin_product_status', product_id=product.id) }}">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <select name="status">
+          <option value="active">공개</option>
+          <option value="blocked">차단</option>
+        </select>
+        <button type="submit">변경</button>
+      </form>
+    </li>
+  {% endfor %}
+</ul>
+
+<h3>신고 관리</h3>
+<ul>
+  {% for report in reports %}
+    <li>
+      {{ report.reporter_name }} → {{ report.target_type }} {{ report.target_id }}:
+      {{ report.reason }} / {{ report.status }}
+      <form class="nav-form" method="post"
+            action="{{ url_for('admin_report_status', report_id=report.id) }}">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <select name="status">
+          <option value="pending">대기</option>
+          <option value="resolved">처리 완료</option>
+          <option value="dismissed">기각</option>
+        </select>
+        <button type="submit">변경</button>
+      </form>
+    </li>
+  {% endfor %}
+</ul>
+
+<h3>송금 내역</h3>
+<ul>
+  {% for transfer in transfers %}
+    <li>
+      {{ transfer.sender_name }} → {{ transfer.recipient_name }}:
+      {{ transfer.amount }} 포인트 / {{ transfer.created_at }}
+    </li>
+  {% else %}
+    <li>송금 내역이 없습니다.</li>
+  {% endfor %}
+</ul>
+
+<h3>메시지 현황</h3>
+<p>저장된 전체·1:1 메시지 수: {{ message_count }}</p>
+
+<h3>관리자 작업 기록</h3>
+<ul>
+  {% for log in audit_logs %}
+    <li>
+      {{ log.admin_name }} / {{ log.action }} /
+      {{ log.target_type }} {{ log.target_id }} / {{ log.created_at }}
+    </li>
+  {% else %}
+    <li>관리자 작업 기록이 없습니다.</li>
+  {% endfor %}
+</ul>
+{% endblock %}

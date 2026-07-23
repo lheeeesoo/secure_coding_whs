@@ -5,8 +5,10 @@ import sqlite3
 import time
 import uuid
 from datetime import timedelta
+from functools import wraps
 from pathlib import Path
 
+import click
 from dotenv import load_dotenv
 from flask import (
     Flask,
@@ -89,6 +91,18 @@ def get_product_or_404(product_id):
 def require_product_owner(product):
     if session.get('user_id') != product['seller_id']:
         abort(403)
+
+
+def admin_required(view):
+    @wraps(view)
+    def wrapped_view(*args, **kwargs):
+        if 'user_id' not in session:
+            return redirect(url_for('login'))
+        if g.current_user is None or g.current_user['role'] != 'admin':
+            abort(403)
+        return view(*args, **kwargs)
+
+    return wrapped_view
 
 
 def escape_like(value):
@@ -224,6 +238,16 @@ def init_db():
                 created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
             )
         """)
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS audit_log (
+                id TEXT PRIMARY KEY,
+                admin_id TEXT NOT NULL,
+                action TEXT NOT NULL,
+                target_type TEXT NOT NULL,
+                target_id TEXT NOT NULL,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
         ensure_column(db, 'product', 'image_filename', 'TEXT')
         ensure_column(db, 'product', 'status', "TEXT NOT NULL DEFAULT 'active'")
         ensure_column(db, 'user', 'role', "TEXT NOT NULL DEFAULT 'user'")
@@ -233,6 +257,62 @@ def init_db():
         ensure_column(db, 'report', 'status', "TEXT NOT NULL DEFAULT 'pending'")
         ensure_column(db, 'report', 'created_at', 'TEXT')
         db.commit()
+
+
+@app.cli.command('create-admin')
+@click.option('--username', prompt=True)
+@click.password_option()
+def create_admin(username, password):
+    """관리자 계정을 안전하게 생성하거나 갱신합니다."""
+    username = username.strip()
+    validation_error = validate_registration(username, password)
+    if validation_error:
+        raise click.ClickException(validation_error)
+
+    init_db()
+    db = get_db()
+    existing_user = db.execute(
+        'SELECT id FROM user WHERE username = ?',
+        (username,),
+    ).fetchone()
+    password_hash = generate_password_hash(password, method='scrypt')
+    if existing_user:
+        db.execute(
+            """
+            UPDATE user
+            SET password = ?, role = 'admin', status = 'active'
+            WHERE id = ?
+            """,
+            (password_hash, existing_user['id']),
+        )
+    else:
+        db.execute(
+            """
+            INSERT INTO user
+                (id, username, password, role, status, balance)
+            VALUES (?, ?, ?, 'admin', 'active', 100000)
+            """,
+            (str(uuid.uuid4()), username, password_hash),
+        )
+    db.commit()
+    click.echo(f'관리자 계정 {username}을(를) 준비했습니다.')
+
+
+def record_admin_action(db, action, target_type, target_id):
+    db.execute(
+        """
+        INSERT INTO audit_log
+            (id, admin_id, action, target_type, target_id, created_at)
+        VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+        """,
+        (
+            str(uuid.uuid4()),
+            session['user_id'],
+            action,
+            target_type,
+            target_id,
+        ),
+    )
 
 
 @app.before_request
@@ -626,6 +706,131 @@ def wallet():
         transfer_token=transfer_token,
         selected_recipient=request.args.get('recipient_id', ''),
     )
+
+
+@app.route('/admin')
+@admin_required
+def admin_dashboard():
+    db = get_db()
+    all_users = db.execute(
+        """
+        SELECT id, username, role, status, balance
+        FROM user ORDER BY username
+        """
+    ).fetchall()
+    all_products = db.execute(
+        """
+        SELECT product.id, product.title, product.status,
+               user.username AS seller_name
+        FROM product
+        JOIN user ON user.id = product.seller_id
+        ORDER BY product.rowid DESC
+        """
+    ).fetchall()
+    all_reports = db.execute(
+        """
+        SELECT report.*, user.username AS reporter_name
+        FROM report
+        JOIN user ON user.id = report.reporter_id
+        ORDER BY report.rowid DESC
+        """
+    ).fetchall()
+    recent_transfers = db.execute(
+        """
+        SELECT transfer.*, sender.username AS sender_name,
+               recipient.username AS recipient_name
+        FROM transfer
+        JOIN user AS sender ON sender.id = transfer.sender_id
+        JOIN user AS recipient ON recipient.id = transfer.recipient_id
+        ORDER BY transfer.rowid DESC LIMIT 100
+        """
+    ).fetchall()
+    recent_audit_logs = db.execute(
+        """
+        SELECT audit_log.*, user.username AS admin_name
+        FROM audit_log
+        JOIN user ON user.id = audit_log.admin_id
+        ORDER BY audit_log.rowid DESC LIMIT 100
+        """
+    ).fetchall()
+    message_count = db.execute(
+        'SELECT COUNT(*) AS count FROM message'
+    ).fetchone()['count']
+    return render_template(
+        'admin.html',
+        users=all_users,
+        products=all_products,
+        reports=all_reports,
+        transfers=recent_transfers,
+        audit_logs=recent_audit_logs,
+        message_count=message_count,
+    )
+
+
+@app.route('/admin/user/<user_id>/status', methods=['POST'])
+@admin_required
+def admin_user_status(user_id):
+    new_status = request.form.get('status', '')
+    if new_status not in {'active', 'suspended'}:
+        abort(400)
+    if user_id == session['user_id'] and new_status == 'suspended':
+        flash('현재 관리자 계정은 휴면 처리할 수 없습니다.')
+        return redirect(url_for('admin_dashboard'))
+
+    db = get_db()
+    result = db.execute(
+        'UPDATE user SET status = ? WHERE id = ?',
+        (new_status, user_id),
+    )
+    if result.rowcount != 1:
+        db.rollback()
+        abort(404)
+    record_admin_action(db, f'set_status:{new_status}', 'user', user_id)
+    db.commit()
+    flash('사용자 상태를 변경했습니다.')
+    return redirect(url_for('admin_dashboard'))
+
+
+@app.route('/admin/product/<product_id>/status', methods=['POST'])
+@admin_required
+def admin_product_status(product_id):
+    new_status = request.form.get('status', '')
+    if new_status not in {'active', 'blocked'}:
+        abort(400)
+
+    db = get_db()
+    result = db.execute(
+        'UPDATE product SET status = ? WHERE id = ?',
+        (new_status, product_id),
+    )
+    if result.rowcount != 1:
+        db.rollback()
+        abort(404)
+    record_admin_action(db, f'set_status:{new_status}', 'product', product_id)
+    db.commit()
+    flash('상품 상태를 변경했습니다.')
+    return redirect(url_for('admin_dashboard'))
+
+
+@app.route('/admin/report/<report_id>/status', methods=['POST'])
+@admin_required
+def admin_report_status(report_id):
+    new_status = request.form.get('status', '')
+    if new_status not in {'pending', 'resolved', 'dismissed'}:
+        abort(400)
+
+    db = get_db()
+    result = db.execute(
+        'UPDATE report SET status = ? WHERE id = ?',
+        (new_status, report_id),
+    )
+    if result.rowcount != 1:
+        db.rollback()
+        abort(404)
+    record_admin_action(db, f'set_status:{new_status}', 'report', report_id)
+    db.commit()
+    flash('신고 처리 상태를 변경했습니다.')
+    return redirect(url_for('admin_dashboard'))
 
 # 상품 등록
 @app.route('/product/new', methods=['GET', 'POST'])
