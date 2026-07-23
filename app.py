@@ -196,7 +196,10 @@ def init_db():
                 id TEXT PRIMARY KEY,
                 reporter_id TEXT NOT NULL,
                 target_id TEXT NOT NULL,
-                reason TEXT NOT NULL
+                reason TEXT NOT NULL,
+                target_type TEXT,
+                status TEXT NOT NULL DEFAULT 'pending',
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
             )
         """)
         ensure_column(db, 'product', 'image_filename', 'TEXT')
@@ -204,6 +207,9 @@ def init_db():
         ensure_column(db, 'user', 'role', "TEXT NOT NULL DEFAULT 'user'")
         ensure_column(db, 'user', 'status', "TEXT NOT NULL DEFAULT 'active'")
         ensure_column(db, 'user', 'balance', 'INTEGER NOT NULL DEFAULT 100000')
+        ensure_column(db, 'report', 'target_type', 'TEXT')
+        ensure_column(db, 'report', 'status', "TEXT NOT NULL DEFAULT 'pending'")
+        ensure_column(db, 'report', 'created_at', 'TEXT')
         db.commit()
 
 
@@ -511,6 +517,11 @@ def delete_product(product_id):
 @app.route('/product/<product_id>')
 def view_product(product_id):
     product = get_product_or_404(product_id)
+    current_user = g.get('current_user')
+    is_owner = session.get('user_id') == product['seller_id']
+    is_admin = current_user is not None and current_user['role'] == 'admin'
+    if product['status'] != 'active' and not is_owner and not is_admin:
+        abort(404)
     cursor = get_db().cursor()
     # 판매자 정보 조회
     cursor.execute("SELECT * FROM user WHERE id = ?", (product['seller_id'],))
@@ -530,19 +541,86 @@ def report():
     if 'user_id' not in session:
         return redirect(url_for('login'))
     if request.method == 'POST':
-        target_id = request.form['target_id']
-        reason = request.form['reason']
+        target_type = request.form.get('target_type', '')
+        target_id = request.form.get('target_id', '').strip()
+        reason = request.form.get('reason', '').strip()
+        if target_type not in {'user', 'product'}:
+            flash('올바른 신고 대상 유형을 선택하세요.')
+            return redirect(url_for('report'))
+        if not 10 <= len(reason) <= 500:
+            flash('신고 사유는 10~500자여야 합니다.')
+            return redirect(url_for('report', target_type=target_type, target_id=target_id))
+
         db = get_db()
         cursor = db.cursor()
+        if target_type == 'user':
+            target = cursor.execute(
+                'SELECT id FROM user WHERE id = ? AND status = ?',
+                (target_id, 'active'),
+            ).fetchone()
+            if target_id == session['user_id']:
+                flash('자기 자신은 신고할 수 없습니다.')
+                return redirect(url_for('report'))
+        else:
+            target = cursor.execute(
+                'SELECT id, seller_id FROM product WHERE id = ? AND status = ?',
+                (target_id, 'active'),
+            ).fetchone()
+            if target is not None and target['seller_id'] == session['user_id']:
+                flash('자신의 상품은 신고할 수 없습니다.')
+                return redirect(url_for('report'))
+
+        if target is None:
+            flash('신고 대상을 찾을 수 없습니다.')
+            return redirect(url_for('report'))
+
+        duplicate = cursor.execute(
+            """
+            SELECT id FROM report
+            WHERE reporter_id = ? AND target_type = ? AND target_id = ?
+            """,
+            (session['user_id'], target_type, target_id),
+        ).fetchone()
+        if duplicate is not None:
+            flash('이미 신고한 대상입니다.')
+            return redirect(url_for('dashboard'))
+
         report_id = str(uuid.uuid4())
         cursor.execute(
-            "INSERT INTO report (id, reporter_id, target_id, reason) VALUES (?, ?, ?, ?)",
-            (report_id, session['user_id'], target_id, reason)
+            """
+            INSERT INTO report
+                (id, reporter_id, target_type, target_id, reason, status, created_at)
+            VALUES (?, ?, ?, ?, ?, 'pending', CURRENT_TIMESTAMP)
+            """,
+            (report_id, session['user_id'], target_type, target_id, reason)
         )
+        report_count = cursor.execute(
+            """
+            SELECT COUNT(DISTINCT reporter_id) AS count
+            FROM report
+            WHERE target_type = ? AND target_id = ?
+            """,
+            (target_type, target_id),
+        ).fetchone()['count']
+        if report_count >= 3:
+            if target_type == 'product':
+                cursor.execute(
+                    "UPDATE product SET status = 'blocked' WHERE id = ?",
+                    (target_id,),
+                )
+            else:
+                cursor.execute(
+                    "UPDATE user SET status = 'suspended' WHERE id = ?",
+                    (target_id,),
+                )
         db.commit()
         flash('신고가 접수되었습니다.')
         return redirect(url_for('dashboard'))
-    return render_template('report.html')
+    return render_template(
+        'report.html',
+        selected_type=request.args.get('target_type', ''),
+        selected_id=request.args.get('target_id', '')[:36],
+    )
 
 # 실시간 채팅: 클라이언트가 메시지를 보내면 전체 브로드캐스트
 @socketio.on('send_message')

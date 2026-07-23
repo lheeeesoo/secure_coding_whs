@@ -4,9 +4,17 @@
 <h2>신고하기</h2>
 <form method="post">
   <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
-  신고 대상 (사용자ID 또는 상품ID): <input type="text" name="target_id" required><br>
-  신고 사유: <br>
-  <textarea name="reason" rows="4" cols="50" required></textarea><br>
+  신고 대상 유형:
+  <select name="target_type" required>
+    <option value="">선택</option>
+    <option value="user" {% if selected_type == 'user' %}selected{% endif %}>사용자</option>
+    <option value="product" {% if selected_type == 'product' %}selected{% endif %}>상품</option>
+  </select><br>
+  신고 대상 ID:
+  <input type="text" name="target_id" maxlength="36" value="{{ selected_id }}" required><br>
+  신고 사유:<br>
+  <textarea name="reason" rows="4" cols="50" minlength="10"
+            maxlength="500" required></textarea><br>
   <button type="submit">신고 접수</button>
 </form>
 {% endblock %}
