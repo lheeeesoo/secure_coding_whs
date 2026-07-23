@@ -103,6 +103,7 @@
     {% if session.get('user_id') %}
       <a href="{{ url_for('dashboard') }}">대시보드</a>
       <a href="{{ url_for('users') }}">사용자</a>
+      <a href="{{ url_for('wallet') }}">포인트</a>
       <a href="{{ url_for('profile') }}">프로필</a>
       <a href="{{ url_for('report') }}">신고하기</a>
       <form class="nav-form" method="post" action="{{ url_for('logout') }}">

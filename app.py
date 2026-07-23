@@ -1,5 +1,6 @@
 import os
 import re
+import secrets
 import sqlite3
 import time
 import uuid
@@ -210,6 +211,16 @@ def init_db():
                 sender_id TEXT NOT NULL,
                 recipient_id TEXT,
                 content TEXT NOT NULL,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS transfer (
+                id TEXT PRIMARY KEY,
+                sender_id TEXT NOT NULL,
+                recipient_id TEXT NOT NULL,
+                amount INTEGER NOT NULL,
+                request_token TEXT UNIQUE NOT NULL,
                 created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
             )
         """)
@@ -495,6 +506,125 @@ def direct_messages(other_user_id):
         'direct_messages.html',
         other_user=other_user,
         messages=messages,
+    )
+
+
+@app.route('/wallet', methods=['GET', 'POST'])
+def wallet():
+    if 'user_id' not in session:
+        return redirect(url_for('login'))
+
+    db = get_db()
+    if request.method == 'POST':
+        request_token = request.form.get('request_token', '')
+        expected_token = session.pop('transfer_token', None)
+        if not expected_token or not secrets.compare_digest(request_token, expected_token):
+            flash('중복되거나 만료된 송금 요청입니다.')
+            return redirect(url_for('wallet'))
+
+        recipient_id = request.form.get('recipient_id', '')
+        amount_text = request.form.get('amount', '').strip()
+        if recipient_id == session['user_id']:
+            flash('자기 자신에게는 송금할 수 없습니다.')
+            return redirect(url_for('wallet'))
+        if not amount_text.isdigit():
+            flash('송금액은 1 이상의 정수여야 합니다.')
+            return redirect(url_for('wallet'))
+
+        amount = int(amount_text)
+        if not 1 <= amount <= 1_000_000:
+            flash('한 번에 1포인트 이상 100만 포인트 이하만 송금할 수 있습니다.')
+            return redirect(url_for('wallet'))
+
+        try:
+            db.execute('BEGIN IMMEDIATE')
+            recipient = db.execute(
+                """
+                SELECT id FROM user
+                WHERE id = ? AND status = 'active'
+                """,
+                (recipient_id,),
+            ).fetchone()
+            if recipient is None:
+                db.rollback()
+                flash('송금할 사용자를 찾을 수 없습니다.')
+                return redirect(url_for('wallet'))
+
+            debit = db.execute(
+                """
+                UPDATE user
+                SET balance = balance - ?
+                WHERE id = ? AND status = 'active' AND balance >= ?
+                """,
+                (amount, session['user_id'], amount),
+            )
+            if debit.rowcount != 1:
+                db.rollback()
+                flash('잔액이 부족합니다.')
+                return redirect(url_for('wallet'))
+
+            db.execute(
+                'UPDATE user SET balance = balance + ? WHERE id = ?',
+                (amount, recipient_id),
+            )
+            db.execute(
+                """
+                INSERT INTO transfer
+                    (id, sender_id, recipient_id, amount, request_token, created_at)
+                VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+                """,
+                (
+                    str(uuid.uuid4()),
+                    session['user_id'],
+                    recipient_id,
+                    amount,
+                    request_token,
+                ),
+            )
+            db.commit()
+        except sqlite3.IntegrityError:
+            db.rollback()
+            flash('이미 처리된 송금 요청입니다.')
+            return redirect(url_for('wallet'))
+
+        flash('포인트를 송금했습니다.')
+        return redirect(url_for('wallet'))
+
+    transfer_token = secrets.token_urlsafe(32)
+    session['transfer_token'] = transfer_token
+    current_user = db.execute(
+        'SELECT id, username, balance FROM user WHERE id = ?',
+        (session['user_id'],),
+    ).fetchone()
+    recipients = db.execute(
+        """
+        SELECT id, username FROM user
+        WHERE status = 'active' AND id != ?
+        ORDER BY username
+        LIMIT 100
+        """,
+        (session['user_id'],),
+    ).fetchall()
+    transfers = db.execute(
+        """
+        SELECT transfer.*, sender.username AS sender_name,
+               recipient.username AS recipient_name
+        FROM transfer
+        JOIN user AS sender ON sender.id = transfer.sender_id
+        JOIN user AS recipient ON recipient.id = transfer.recipient_id
+        WHERE transfer.sender_id = ? OR transfer.recipient_id = ?
+        ORDER BY transfer.rowid DESC
+        LIMIT 100
+        """,
+        (session['user_id'], session['user_id']),
+    ).fetchall()
+    return render_template(
+        'wallet.html',
+        user=current_user,
+        recipients=recipients,
+        transfers=transfers,
+        transfer_token=transfer_token,
+        selected_recipient=request.args.get('recipient_id', ''),
     )
 
 # 상품 등록

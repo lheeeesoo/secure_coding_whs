@@ -10,6 +10,11 @@
     </a>
   </p>
   <p>
+    <a href="{{ url_for('wallet', recipient_id=user.id) }}">
+      포인트 보내기
+    </a>
+  </p>
+  <p>
     <a href="{{ url_for('report', target_type='user', target_id=user.id) }}">
       이 사용자 신고
     </a>
