@@ -1,12 +1,43 @@
+import os
+import re
 import sqlite3
 import uuid
+from datetime import timedelta
+
+from dotenv import load_dotenv
 from flask import Flask, render_template, request, redirect, url_for, session, flash, g
 from flask_socketio import SocketIO, send
+from flask_wtf.csrf import CSRFProtect
+from werkzeug.security import check_password_hash, generate_password_hash
 
+load_dotenv()
 app = Flask(__name__)
-app.config['SECRET_KEY'] = 'secret!'
+secret_key = os.environ.get('SECRET_KEY')
+if not secret_key:
+    raise RuntimeError('SECRET_KEY 환경변수를 설정해야 합니다.')
+
+app.config.update(
+    SECRET_KEY=secret_key,
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SAMESITE='Lax',
+    SESSION_COOKIE_SECURE=os.environ.get('SESSION_COOKIE_SECURE', 'false').lower() == 'true',
+    PERMANENT_SESSION_LIFETIME=timedelta(minutes=30),
+)
 DATABASE = 'market.db'
 socketio = SocketIO(app)
+csrf = CSRFProtect(app)
+
+USERNAME_PATTERN = re.compile(r'^[A-Za-z0-9_]{3,20}$')
+
+
+def validate_registration(username, password):
+    if not USERNAME_PATTERN.fullmatch(username):
+        return '사용자명은 3~20자의 영문, 숫자, 밑줄만 사용할 수 있습니다.'
+    if not 8 <= len(password) <= 72:
+        return '비밀번호는 8~72자여야 합니다.'
+    if not re.search(r'[A-Za-z]', password) or not re.search(r'\d', password):
+        return '비밀번호에는 영문과 숫자가 각각 하나 이상 포함되어야 합니다.'
+    return None
 
 # 데이터베이스 연결 관리: 요청마다 연결 생성 후 사용, 종료 시 close
 def get_db():
@@ -68,8 +99,13 @@ def index():
 @app.route('/register', methods=['GET', 'POST'])
 def register():
     if request.method == 'POST':
-        username = request.form['username']
-        password = request.form['password']
+        username = request.form.get('username', '').strip()
+        password = request.form.get('password', '')
+        validation_error = validate_registration(username, password)
+        if validation_error:
+            flash(validation_error)
+            return redirect(url_for('register'))
+
         db = get_db()
         cursor = db.cursor()
         # 중복 사용자 체크
@@ -79,7 +115,7 @@ def register():
             return redirect(url_for('register'))
         user_id = str(uuid.uuid4())
         cursor.execute("INSERT INTO user (id, username, password) VALUES (?, ?, ?)",
-                       (user_id, username, password))
+                       (user_id, username, generate_password_hash(password, method='scrypt')))
         db.commit()
         flash('회원가입이 완료되었습니다. 로그인 해주세요.')
         return redirect(url_for('login'))
@@ -89,13 +125,15 @@ def register():
 @app.route('/login', methods=['GET', 'POST'])
 def login():
     if request.method == 'POST':
-        username = request.form['username']
-        password = request.form['password']
+        username = request.form.get('username', '').strip()
+        password = request.form.get('password', '')
         db = get_db()
         cursor = db.cursor()
-        cursor.execute("SELECT * FROM user WHERE username = ? AND password = ?", (username, password))
+        cursor.execute("SELECT * FROM user WHERE username = ?", (username,))
         user = cursor.fetchone()
-        if user:
+        if user and check_password_hash(user['password'], password):
+            session.clear()
+            session.permanent = True
             session['user_id'] = user['id']
             flash('로그인 성공!')
             return redirect(url_for('dashboard'))
@@ -105,9 +143,9 @@ def login():
     return render_template('login.html')
 
 # 로그아웃
-@app.route('/logout')
+@app.route('/logout', methods=['POST'])
 def logout():
-    session.pop('user_id', None)
+    session.clear()
     flash('로그아웃되었습니다.')
     return redirect(url_for('index'))
 
@@ -207,4 +245,5 @@ def handle_send_message_event(data):
 
 if __name__ == '__main__':
     init_db()  # 앱 컨텍스트 내에서 테이블 생성
-    socketio.run(app, debug=True)
+    debug_mode = os.environ.get('FLASK_DEBUG', 'false').lower() == 'true'
+    socketio.run(app, debug=debug_mode)
